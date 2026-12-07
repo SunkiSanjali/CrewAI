@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pydantic
+crewai
+crewai-tools
+pandas
+requests
+beautifulsoup4
+duckduckgo-search
