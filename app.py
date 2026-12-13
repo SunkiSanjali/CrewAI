@@ -1,674 +1,1109 @@
+"""CrewAI Project API.
+
+Exposes ten CrewAI projects rebuilt from the original Colab notebooks as JSON
+endpoints: Projects 1-4 are Crews (Agent/Task/Crew), projects 5-10 are Flows
+(Flow with @start/@listen/@router). The Gemini LLM key is loaded from .env.
+
+Run locally:
+    python app.py
+    uvicorn app:app --port 8000
+"""
+
 import asyncio
+import json
 import os
 import re
+import time
+import uuid
+from datetime import datetime, timezone
 from io import StringIO
+from pathlib import Path
 from typing import Any, Literal
 
-os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
-os.environ["OTEL_SDK_DISABLED"] = "true"
+from dotenv import load_dotenv
+
+load_dotenv()
 
 import pandas as pd
 import requests
+import uvicorn
 from bs4 import BeautifulSoup
 from crewai import Agent, Crew, LLM, Process, Task
 from crewai.flow.flow import Flow, and_, listen, or_, router, start
 from crewai.tools import BaseTool
 from crewai_tools import ScrapeWebsiteTool
 from duckduckgo_search import DDGS
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
 
+os.environ.setdefault("CREWAI_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("OTEL_SDK_DISABLED", "true")
 
-app = FastAPI(title="CREWAI Project API", version="1.0.0")
+BASE_DIR = Path(__file__).resolve().parent
+ARTIFACTS_DIR = BASE_DIR / "artifacts"
+ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
-
-class SearchTool(BaseTool):
-	name: str = "DuckDuckGo web search"
-	description: str = "Search the public web and return concise result snippets."
-
-	def _run(self, query: str) -> str:
-		try:
-			with DDGS() as search:
-				results = list(search.text(query, max_results=5))
-			return "\n".join(
-				f"{item.get('title', '')}: {item.get('body', '')} ({item.get('href', '')})"
-				for item in results
-			) or "No search results found."
-		except Exception as exc:
-			raise RuntimeError("DuckDuckGo search failed.") from exc
+app = FastAPI(title="CrewAI Project API", version="1.0.0")
 
 
-class SalesStats(BaseModel):
-	rows: int
-	columns: list[str]
-	numeric_summary: dict[str, dict[str, float]]
+# ---------------------------------------------------------------------------
+# LLM + retry
+# ---------------------------------------------------------------------------
 
+def create_llm() -> LLM:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GEMINI_API_KEY is not configured. Set it in .env",
+        )
+    return LLM(model="gemini/gemini-3.8-flash", api_key=api_key)
+
+
+def prompt_llm(llm: LLM, prompt: str, max_attempts: int = 3) -> str:
+    """Call the LLM, retrying up to max_attempts on temporary failures."""
+    last_error: str | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = llm.call([{"role": "user", "content": prompt}])
+            return str(response)
+        except Exception as exc:  # noqa: BLE001 - surface as HTTP error
+            last_error = str(exc)
+            message = last_error.lower()
+            temporary = any(
+                token in message
+                for token in ("503", "rate limit", "ratelimit", "quota", "timeout", "unavailable")
+            )
+            if attempt == max_attempts or not temporary:
+                break
+            time.sleep(1.5 * attempt)
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"LLM call failed after {max_attempts} attempts: {last_error}",
+    )
+
+
+def execute_crew_with_retry(crew: Crew, max_attempts: int = 3) -> Any:
+    last_error: str | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return crew.kickoff()
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+            message = last_error.lower()
+            temporary = any(
+                token in message
+                for token in ("503", "rate limit", "ratelimit", "quota", "timeout", "unavailable")
+            )
+            if attempt == max_attempts or not temporary:
+                break
+            time.sleep(1.5 * attempt)
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"Crew execution failed after {max_attempts} attempts: {last_error}",
+    )
+
+
+def crew_output_text(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    raw = getattr(result, "raw", None)
+    return str(raw if raw is not None else result)
+
+
+def save_artifact(project_number: int, slug: str, content: str) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    unique = uuid.uuid4().hex[:8]
+    filename = f"p{project_number}_{slug}_{stamp}_{unique}.txt"
+    path = ARTIFACTS_DIR / filename
+    path.write_text(content, encoding="utf-8")
+    return str(path)
+
+
+def json_artifact(project_number: int, slug: str, data: Any) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    unique = uuid.uuid4().hex[:8]
+    filename = f"p{project_number}_{slug}_{stamp}_{unique}.json"
+    path = ARTIFACTS_DIR / filename
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return str(path)
+
+
+# ---------------------------------------------------------------------------
+# Web search tool (projects 1, 2, 10)
+# ---------------------------------------------------------------------------
+
+class WebSearchTool(BaseTool):
+    name: str = "web_search"
+    description: str = "Search the public web and return concise snippets."
+
+    def _run(self, query: str) -> str:
+        try:
+            with DDGS() as search:
+                results = list(search.text(query, max_results=5))
+            return "\n".join(
+                f"{item.get('title', '')}: {item.get('body', '')} ({item.get('href', '')})"
+                for item in results
+            ) or "No search results found."
+        except Exception as exc:
+            raise RuntimeError("Web search failed.") from exc
+
+
+# ---------------------------------------------------------------------------
+# Pydantic request models (with examples for /docs)
+# ---------------------------------------------------------------------------
 
 class BlogRequest(BaseModel):
-	topic: str = Field(min_length=3, max_length=500)
+    topic: str = Field(min_length=3, max_length=500, json_schema_extra={"example": "The rise of remote work"})
 
 
 class CompetitorRequest(BaseModel):
-	competitor_urls: list[AnyHttpUrl] = Field(min_length=1, max_length=3)
+    competitor_urls: list[AnyHttpUrl] = Field(
+        min_length=1,
+        max_length=3,
+        json_schema_extra={"example": ["https://example-competitor-a.com", "https://example-competitor-b.com"]},
+    )
 
 
 class MeetingRequest(BaseModel):
-	transcript: str = Field(min_length=20, max_length=100_000)
+    transcript: str = Field(
+        min_length=20,
+        max_length=100_000,
+        json_schema_extra={"example": "Thanks everyone for joining. Action: Sarah to draft the proposal by Friday."},
+    )
 
 
 class DataReportRequest(BaseModel):
-	csv_text: str = Field(min_length=5, max_length=1_000_000)
+    csv_text: str = Field(
+        min_length=5,
+        max_length=1_000_000,
+        json_schema_extra={"example": "date,revenue,region\n2024-01-01,1000,US\n2024-01-02,1200,EU"},
+    )
 
 
 class SupportRequest(BaseModel):
-	ticket: str = Field(min_length=5, max_length=20_000)
+    ticket: str = Field(
+        min_length=5,
+        max_length=20_000,
+        json_schema_extra={"example": "I cannot reset my password."},
+    )
 
 
 class ResumeRequest(BaseModel):
-	resume_text: str = Field(min_length=30, max_length=50_000)
-	job_description: str = Field(min_length=30, max_length=30_000)
+    resume_text: str = Field(min_length=30, max_length=50_000)
+    job_description: str = Field(min_length=30, max_length=30_000)
 
 
 class BugRequest(BaseModel):
-	title: str = Field(min_length=3, max_length=500)
-	body: str = Field(min_length=5, max_length=30_000)
-	docs_url: AnyHttpUrl | None = None
+    title: str = Field(min_length=3, max_length=500)
+    body: str = Field(min_length=5, max_length=30_000)
+    docs_url: AnyHttpUrl | None = None
 
 
 class RepurposeRequest(BaseModel):
-	article_url: AnyHttpUrl | None = None
-	article_text: str | None = Field(default=None, min_length=50, max_length=100_000)
+    article_url: AnyHttpUrl | None = None
+    article_text: str | None = Field(default=None, min_length=50, max_length=100_000)
 
-	@model_validator(mode="after")
-	def require_article_source(self) -> "RepurposeRequest":
-		if not self.article_url and not self.article_text:
-			raise ValueError("Provide article_url or article_text.")
-		return self
+    @model_validator(mode="after")
+    def _require_one_source(self) -> "RepurposeRequest":
+        if not self.article_url and not self.article_text:
+            raise ValueError("Provide article_url or article_text.")
+        return self
 
 
 class LeadRequest(BaseModel):
-	name: str = Field(min_length=2, max_length=200)
-	website: AnyHttpUrl
+    name: str = Field(min_length=2, max_length=200)
+    website: AnyHttpUrl
 
 
 class ApprovalRequest(BaseModel):
-	topic: str = Field(min_length=3, max_length=500)
-	audience: str = Field(min_length=2, max_length=500)
-	draft: str | None = Field(default=None, min_length=20, max_length=100_000)
-	decision: Literal["approved", "revise"] | None = None
-	feedback: str | None = Field(default=None, max_length=10_000)
+    topic: str = Field(min_length=3, max_length=500)
+    audience: str = Field(min_length=2, max_length=500)
+    draft: str | None = Field(default=None, min_length=20, max_length=100_000)
+    decision: Literal["approved", "revise"] | None = None
+    feedback: str | None = Field(default=None, max_length=10_000)
 
-	@model_validator(mode="after")
-	def validate_review_call(self) -> "ApprovalRequest":
-		if self.draft and not self.decision:
-			raise ValueError("decision is required when a draft is provided.")
-		if self.decision == "revise" and not self.feedback:
-			raise ValueError("feedback is required when decision is revise.")
-		return self
-
-
-def get_llm() -> LLM:
-	api_key = os.getenv("GEMINI_API_KEY")
-	if not api_key:
-		raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured.")
-	return LLM(model="gemini/gemini-2.0-flash", api_key=api_key)
+    @model_validator(mode="after")
+    def _validate_review_inputs(self) -> "ApprovalRequest":
+        if self.draft and not self.decision:
+            raise ValueError("decision is required when a draft is provided.")
+        if self.decision and not self.draft:
+            raise ValueError("draft is required when a decision is provided.")
+        if self.decision == "revise" and not self.feedback:
+            raise ValueError("feedback is required when decision is revise.")
+        return self
 
 
-def run_crew(agents: list[Agent], tasks: list[Task], llm: LLM, process: Process = Process.sequential) -> Any:
-	crew_options: dict[str, Any] = {
-		"agents": agents,
-		"tasks": tasks,
-		"process": process,
-		"verbose": False,
-	}
-	if process == Process.hierarchical:
-		crew_options["manager_llm"] = llm
-	return Crew(**crew_options).kickoff()
+# ---------------------------------------------------------------------------
+# Validation -> 400
+# ---------------------------------------------------------------------------
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request: Request, exc: RequestValidationError):
+    errors = [{"field": ".".join(str(p) for p in err.get("loc", [])), "message": err.get("msg")} for err in exc.errors()]
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={"error": "invalid_input", "details": errors},
+    )
 
 
-def output_text(result: Any) -> str:
-	if isinstance(result, str):
-		return result
-	raw = getattr(result, "raw", None)
-	return str(raw if raw is not None else result)
-
-
-def make_agent(role: str, goal: str, backstory: str, llm: LLM, tools: list[Any] | None = None) -> Agent:
-	return Agent(
-		role=role,
-		goal=goal,
-		backstory=backstory,
-		llm=llm,
-		tools=tools or [],
-		verbose=False,
-	)
-
-
-def make_task(description: str, expected_output: str, agent: Agent, **kwargs: Any) -> Task:
-	return Task(description=description, expected_output=expected_output, agent=agent, **kwargs)
-
-
-def call_llm(llm: LLM, prompt: str) -> str:
-	response = llm.call([{"role": "user", "content": prompt}])
-	return str(response)
-
-
-def safe_response(operation: Any) -> Any:
-	try:
-		result = operation()
-		if isinstance(result, BaseModel):
-			return result.model_dump(mode="json")
-		return result
-	except HTTPException:
-		raise
-	except Exception as exc:
-		raise HTTPException(status_code=502, detail="The agent workflow failed to complete.") from exc
-
-
-async def safe_response_async(operation: Any) -> Any:
-	try:
-		result = await operation()
-		if isinstance(result, BaseModel):
-			return result.model_dump(mode="json")
-		return result
-	except HTTPException:
-		raise
-	except Exception as exc:
-		raise HTTPException(status_code=502, detail="The agent workflow failed to complete.") from exc
-
-
-def one_agent_crew(
-	llm: LLM,
-	role: str,
-	goal: str,
-	backstory: str,
-	task_description: str,
-	expected_output: str,
-	tools: list[Any] | None = None,
-) -> str:
-	agent = make_agent(role, goal, backstory, llm, tools)
-	task = make_task(task_description, expected_output, agent)
-	return output_text(run_crew([agent], [task], llm))
-
+# ---------------------------------------------------------------------------
+# GET routes
+# ---------------------------------------------------------------------------
 
 @app.get("/")
 def root() -> dict[str, str]:
-	return safe_response(lambda: {"service": "CREWAI Project API", "docs": "/docs", "health": "/health"})
+    return {"service": "CrewAI Project API", "docs": "/docs", "health": "/health"}
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-	return safe_response(lambda: {"status": "ok"})
+    return {"status": "ok"}
 
 
-# Sequential research, drafting, and editing for a Markdown blog post.
-@app.post("/agent/1")
-def blog_post(request: BlogRequest) -> dict[str, str]:
-	def execute() -> dict[str, str]:
-		llm = get_llm()
-		researcher = make_agent(
-			"Researcher", "Find accurate, current information", "A careful web researcher.", llm, [SearchTool()]
-		)
-		writer = make_agent("Writer", "Write a useful 600-word blog draft", "A clear, engaging blog writer.", llm)
-		editor = make_agent("Editor", "Improve tone and verify factual consistency", "A precise editor.", llm)
-		tasks = [
-			make_task(f"Research this topic and return useful sourced facts: {request.topic}", "A concise research brief.", researcher),
-			make_task(f"Write an approximately 600-word blog post about {request.topic} from the research.", "A blog draft in Markdown.", writer),
-			make_task("Edit the draft for clarity, consistent tone, and unsupported claims. Return only the final post.", "The finished Markdown blog post.", editor),
-		]
-		return {"blog_post": output_text(run_crew([researcher, writer, editor], tasks, llm))}
+# ---------------------------------------------------------------------------
+# Project 1 - Blog Post Crew (sequential: research -> write -> edit)
+# ---------------------------------------------------------------------------
 
-	return safe_response(execute)
+@app.post("/agent1")
+def blog_post(request: BlogRequest) -> dict[str, Any]:
+    """Produces a Markdown blog post from a topic."""
+    llm = create_llm()
 
+    researcher = Agent(
+        role="Blog Researcher",
+        goal="Find accurate, current information on the topic.",
+        backstory="A careful web researcher who cites sources.",
+        llm=llm,
+        tools=[WebSearchTool()],
+        verbose=False,
+    )
+    writer = Agent(
+        role="Blog Writer",
+        goal="Write a useful, well-structured blog draft.",
+        backstory="A clear, engaging blog writer.",
+        llm=llm,
+        verbose=False,
+    )
+    editor = Agent(
+        role="Blog Editor",
+        goal="Improve clarity, tone, and factual consistency.",
+        backstory="A precise editor.",
+        llm=llm,
+        verbose=False,
+    )
 
-# Hierarchical competitor research with site scraping, pricing, news, and SWOT synthesis.
-@app.post("/agent/2")
-def competitor_analysis(request: CompetitorRequest) -> dict[str, str]:
-	def execute() -> dict[str, str]:
-		llm = get_llm()
-		scraper = make_agent(
-			"Site Scraper", "Extract useful public company information", "A diligent website analyst.", llm,
-			[ScrapeWebsiteTool(website_url=str(url)) for url in request.competitor_urls],
-		)
-		pricing = make_agent("Pricing Analyst", "Compare public pricing and packaging", "A commercial analyst.", llm)
-		news = make_agent("News Analyst", "Find recent competitor developments", "A concise market researcher.", llm, [SearchTool()])
-		strategist = make_agent("Strategist", "Synthesize findings into a SWOT comparison", "A pragmatic strategy consultant.", llm)
-		urls = ", ".join(str(url) for url in request.competitor_urls)
-		tasks = [
-			make_task(f"Review these competitor sites and report product, audience, and positioning: {urls}", "Comparable site notes.", scraper),
-			make_task(f"Analyze pricing and packaging for: {urls}. Note uncertainty where pricing is unavailable.", "A pricing comparison.", pricing),
-			make_task(f"Search for recent news about these companies: {urls}", "A sourced news summary.", news),
-			make_task("Create a concise Markdown report with competitor summaries and a comparative SWOT table.", "A Markdown competitor analysis.", strategist),
-		]
-		report = output_text(run_crew([scraper, pricing, news, strategist], tasks, llm, Process.hierarchical))
-		return {"report": report}
+    task_research = Task(
+        description=f"Research this topic and return concise sourced facts: {request.topic}",
+        expected_output="A short research brief with key facts.",
+        agent=researcher,
+    )
+    task_write = Task(
+        description=f"Write an approximately 600-word blog post about {request.topic} based on the research.",
+        expected_output="A blog draft in Markdown.",
+        agent=writer,
+    )
+    task_edit = Task(
+        description="Edit the draft for clarity, consistent tone, and unsupported claims. Return only the final post.",
+        expected_output="The finished Markdown blog post.",
+        agent=editor,
+    )
 
-	return safe_response(execute)
-
-
-# Parallel meeting summary, action, and decision tasks joined by a formatter.
-@app.post("/agent/3")
-def meeting_notes(request: MeetingRequest) -> dict[str, str]:
-	def execute() -> dict[str, str]:
-		llm = get_llm()
-		summarizer = make_agent("Summarizer", "Summarize meetings in five lines", "A concise note-taker.", llm)
-		action_finder = make_agent("Action Finder", "Identify actions, owners, and due dates", "A detail-focused coordinator.", llm)
-		decision_logger = make_agent("Decision Logger", "Record explicit decisions", "A precise meeting secretary.", llm)
-		formatter = make_agent("Formatter", "Assemble readable meeting notes", "An organized editor.", llm)
-		transcript = request.transcript
-		summary_task = make_task(f"Summarize in exactly five lines:\n{transcript}", "Five-line summary.", summarizer, async_execution=True)
-		action_task = make_task(f"Extract each action with owner and due date; mark unknown details as unspecified:\n{transcript}", "Action list with owners and due dates.", action_finder, async_execution=True)
-		decision_task = make_task(f"List decisions explicitly made. Do not invent decisions:\n{transcript}", "Decision log.", decision_logger, async_execution=True)
-		format_task = make_task("Combine the three preceding results into polished Markdown with Summary, Actions, and Decisions headings.", "Complete meeting notes in Markdown.", formatter, context=[summary_task, action_task, decision_task])
-		result = run_crew([summarizer, action_finder, decision_logger, formatter], [summary_task, action_task, decision_task, format_task], llm)
-		return {"meeting_notes": output_text(result)}
-
-	return safe_response(execute)
+    crew = Crew(agents=[researcher, writer, editor], tasks=[task_research, task_write, task_edit], process=Process.sequential, verbose=False)
+    blog = crew_output_text(execute_crew_with_retry(crew))
+    artifact_path = save_artifact(1, "blog_post", blog)
+    return {"project": 1, "result": {"blog_post": blog, "artifact": artifact_path}}
 
 
-# Pandas-backed structured statistics followed by findings and a numeric review.
-@app.post("/agent/4")
+# ---------------------------------------------------------------------------
+# Project 2 - Competitor Analysis Crew (hierarchical: scrape/price/news -> SWOT)
+# ---------------------------------------------------------------------------
+
+@app.post("/agent2")
+def competitor_analysis(request: CompetitorRequest) -> dict[str, Any]:
+    """Produces a hierarchical competitor analysis with a SWOT comparison."""
+    llm = create_llm()
+    urls = [str(url) for url in request.competitor_urls]
+    url_list = ", ".join(urls)
+
+    scraper = Agent(
+        role="Site Scraper",
+        goal="Extract useful public company information from competitor sites.",
+        backstory="A diligent website analyst.",
+        llm=llm,
+        tools=[ScrapeWebsiteTool(website_url=url) for url in urls],
+        verbose=False,
+    )
+    pricing = Agent(
+        role="Pricing Analyst",
+        goal="Compare public pricing and packaging across competitors.",
+        backstory="A commercial analyst.",
+        llm=llm,
+        verbose=False,
+    )
+    news = Agent(
+        role="News Analyst",
+        goal="Find recent competitor developments.",
+        backstory="A concise market researcher.",
+        llm=llm,
+        tools=[WebSearchTool()],
+        verbose=False,
+    )
+    strategist = Agent(
+        role="Strategist",
+        goal="Synthesize findings into a comparative SWOT report.",
+        backstory="A pragmatic strategy consultant.",
+        llm=llm,
+        verbose=False,
+    )
+
+    task_sites = Task(
+        description=f"Review these competitor sites and report product, audience, and positioning: {url_list}",
+        expected_output="Comparable site notes.",
+        agent=scraper,
+    )
+    task_pricing = Task(
+        description=f"Analyze pricing and packaging for: {url_list}. Note uncertainty where pricing is unavailable.",
+        expected_output="A pricing comparison.",
+        agent=pricing,
+    )
+    task_news = Task(
+        description=f"Search for recent news about these companies: {url_list}",
+        expected_output="A sourced news summary.",
+        agent=news,
+    )
+    task_swot = Task(
+        description="Create a concise Markdown report with competitor summaries and a comparative SWOT table.",
+        expected_output="A Markdown competitor analysis report.",
+        agent=strategist,
+    )
+
+    crew = Crew(
+        agents=[scraper, pricing, news, strategist],
+        tasks=[task_sites, task_pricing, task_news, task_swot],
+        process=Process.hierarchical,
+        manager_llm=llm,
+        verbose=False,
+    )
+    report = crew_output_text(execute_crew_with_retry(crew))
+    artifact_path = save_artifact(2, "competitor_analysis", report)
+    return {"project": 2, "result": {"report": report, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Project 3 - Meeting Notes Crew (parallel summary/actions/decisions -> format)
+# ---------------------------------------------------------------------------
+
+@app.post("/agent3")
+def meeting_notes(request: MeetingRequest) -> dict[str, Any]:
+    """Produces formatted meeting notes from a transcript."""
+    llm = create_llm()
+    transcript = request.transcript
+
+    summarizer = Agent(role="Summarizer", goal="Summarize meetings in five lines", backstory="A concise note-taker.", llm=llm, verbose=False)
+    action_finder = Agent(role="Action Finder", goal="Identify actions, owners, and due dates", backstory="A detail-focused coordinator.", llm=llm, verbose=False)
+    decision_logger = Agent(role="Decision Logger", goal="Record explicit decisions", backstory="A precise meeting secretary.", llm=llm, verbose=False)
+    formatter = Agent(role="Formatter", goal="Assemble readable meeting notes", backstory="An organized editor.", llm=llm, verbose=False)
+
+    task_summary = Task(
+        description=f"Summarize in exactly five lines:\n{transcript}",
+        expected_output="A five-line summary.",
+        agent=summarizer,
+        async_execution=True,
+    )
+    task_actions = Task(
+        description=f"Extract each action with owner and due date; mark unknown details as unspecified:\n{transcript}",
+        expected_output="An action list with owners and due dates.",
+        agent=action_finder,
+        async_execution=True,
+    )
+    task_decisions = Task(
+        description=f"List decisions explicitly made. Do not invent decisions:\n{transcript}",
+        expected_output="A decision log.",
+        agent=decision_logger,
+        async_execution=True,
+    )
+    task_format = Task(
+        description="Combine the three preceding results into polished Markdown with Summary, Actions, and Decisions headings.",
+        expected_output="Complete meeting notes in Markdown.",
+        agent=formatter,
+        context=[task_summary, task_actions, task_decisions],
+    )
+
+    crew = Crew(
+        agents=[summarizer, action_finder, decision_logger, formatter],
+        tasks=[task_summary, task_actions, task_decisions, task_format],
+        process=Process.sequential,
+        verbose=False,
+    )
+    notes = crew_output_text(execute_crew_with_retry(crew))
+    artifact_path = save_artifact(3, "meeting_notes", notes)
+    return {"project": 3, "result": {"meeting_notes": notes, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Project 4 - Data Report Crew (pandas stats -> findings -> review)
+# ---------------------------------------------------------------------------
+
+class CsvStats(BaseModel):
+    rows: int
+    columns: list[str]
+    numeric_summary: dict[str, dict[str, float]]
+
+
+@app.post("/agent4")
 def data_report(request: DataReportRequest) -> dict[str, Any]:
-	def execute() -> dict[str, Any]:
-		try:
-			frame = pd.read_csv(StringIO(request.csv_text))
-		except Exception as exc:
-			raise HTTPException(status_code=422, detail="csv_text must contain valid CSV data with a header row.") from exc
-		if frame.empty or len(frame.columns) == 0:
-			raise HTTPException(status_code=422, detail="CSV data must contain at least one row and one column.")
-		numeric = frame.select_dtypes(include="number").describe().to_dict()
-		stats = SalesStats(
-			rows=int(len(frame)),
-			columns=[str(column) for column in frame.columns],
-			numeric_summary={
-				str(column): {str(key): float(value) for key, value in values.items() if pd.notna(value)}
-				for column, values in numeric.items()
-			},
-		)
-		llm = get_llm()
-		analyst = make_agent("Data Analyst", "Describe data statistics accurately", "A rigorous quantitative analyst.", llm)
-		writer = make_agent("Insight Writer", "Select the three most useful findings", "A business-focused analyst.", llm)
-		reviewer = make_agent("Reviewer", "Check each reported number against source statistics", "A skeptical data reviewer.", llm)
-		data_context = stats.model_dump_json()
-		stats_task = make_task(f"Analyze these pandas-computed CSV statistics and return the SalesStats structure only: {data_context}", "A SalesStats object.", analyst, output_pydantic=SalesStats)
-		insight_task = make_task(f"Write the top three useful findings from these verified statistics: {data_context}", "Three concise findings.", writer)
-		review_task = make_task("Review the findings for numerical accuracy against the supplied statistics and return a short Markdown report.", "A checked Markdown report with top three findings.", reviewer, context=[stats_task, insight_task])
-		result = run_crew([analyst, writer, reviewer], [stats_task, insight_task, review_task], llm)
-		return {"stats": stats.model_dump(mode="json"), "report": output_text(result)}
-
-	return safe_response(execute)
-
-
-class SupportState(BaseModel):
-	ticket: str = ""
-	category: str = ""
-	priority: str = "normal"
-	resolution: str = ""
-
-
-class SupportFlow(Flow[SupportState]):
-	@start()
-	def receive_ticket(self) -> str:
-		return self.state.ticket
-
-	@listen(receive_ticket)
-	def categorize_ticket(self) -> str:
-		result = call_llm(get_llm(), f"Categorize this support ticket as billing, account_access, technical, feature, or other. Return only the category.\n\n{self.state.ticket}")
-		normalized = result.strip().lower()
-		self.state.category = next((name for name in ("billing", "account_access", "technical", "feature") if name in normalized), "other")
-		return self.state.category
-
-	@router(categorize_ticket)
-	def route_by_category(self) -> str:
-		return self.state.category if self.state.category in ("billing", "account_access") else "other"
-
-	@listen("billing")
-	def prioritize_billing(self) -> str:
-		self.state.priority = "high"
-		return "billing"
-
-	@listen("account_access")
-	def prioritize_access(self) -> str:
-		self.state.priority = "high"
-		return "account_access"
-
-	@listen("other")
-	def prioritize_other(self) -> str:
-		self.state.priority = "normal"
-		return "other"
-
-	@listen(or_(prioritize_billing, prioritize_access, prioritize_other))
-	def resolve_ticket(self) -> dict[str, str]:
-		self.state.resolution = one_agent_crew(
-			get_llm(), "Support Specialist", "Resolve the customer's ticket clearly and safely.", "A helpful support specialist.",
-			f"Write a concise resolution for this {self.state.category} ticket (priority: {self.state.priority}): {self.state.ticket}",
-			"A customer-ready resolution.",
-		)
-		return {"category": self.state.category, "priority": self.state.priority, "resolution": self.state.resolution}
-
-
-# Routes support tickets by category and assigns high priority to billing and access.
-@app.post("/agent/5")
-def customer_support(request: SupportRequest) -> Any:
-	return safe_response(lambda: SupportFlow().kickoff(inputs={"ticket": request.ticket}))
-
-
-class ResumeState(BaseModel):
-	resume_text: str = ""
-	job_description: str = ""
-	score: int = 0
-	decision: str = ""
-	summary: str = ""
-	rejection_email: str = ""
-
-
-class ResumeFlow(Flow[ResumeState]):
-	@start()
-	def load_resumes(self) -> str:
-		return self.state.resume_text
-
-	@listen(load_resumes)
-	def score_resume(self) -> int:
-		response = call_llm(get_llm(), f"Score the resume's fit to the job description from 0 to 10. Return exactly one integer.\nJOB:\n{self.state.job_description}\nRESUME:\n{self.state.resume_text}")
-		match = re.search(r"\b(10|[0-9])\b", response)
-		if not match:
-			raise ValueError("The resume scorer did not return a valid score.")
-		self.state.score = int(match.group(1))
-		return self.state.score
-
-	@router(score_resume)
-	def check_score(self) -> str:
-		self.state.decision = "shortlist" if self.state.score >= 7 else "reject"
-		return self.state.decision
-
-	@listen("shortlist")
-	def summarize_candidate(self) -> str:
-		self.state.summary = one_agent_crew(
-			get_llm(), "Recruiting Analyst", "Summarize candidate strengths and gaps against the role.", "A fair, evidence-based recruiter.",
-			f"Summarize strengths and gaps for this resume against the job description.\nJOB: {self.state.job_description}\nRESUME: {self.state.resume_text}",
-			"A concise strengths-and-gaps summary.",
-		)
-		return self.state.summary
-
-	@listen("reject")
-	def draft_rejection(self) -> str:
-		self.state.rejection_email = one_agent_crew(
-			get_llm(), "Recruiter", "Draft a kind, professional rejection email.", "A considerate recruiting communicator.",
-			"Write a brief, polite rejection email for an applicant. Do not make claims about the candidate that were not provided.",
-			"A ready-to-send rejection email.",
-		)
-		return self.state.rejection_email
-
-	@listen(or_(summarize_candidate, draft_rejection))
-	def save_results(self) -> dict[str, Any]:
-		response: dict[str, Any] = {"score": self.state.score, "decision": self.state.decision}
-		response["summary" if self.state.decision == "shortlist" else "rejection_email"] = self.state.summary if self.state.decision == "shortlist" else self.state.rejection_email
-		return response
-
-
-# Scores a resume and routes it to a shortlist summary or rejection email.
-@app.post("/agent/6")
-def resume_screening(request: ResumeRequest) -> Any:
-	return safe_response(lambda: ResumeFlow().kickoff(inputs=request.model_dump()))
-
-
-class BugState(BaseModel):
-	title: str = ""
-	body: str = ""
-	docs_url: str = ""
-	issue_type: str = ""
-	label: str = ""
-	comment: str = ""
-
-
-class BugFlow(Flow[BugState]):
-	@start()
-	def read_issue(self) -> str:
-		return f"{self.state.title}\n{self.state.body}"
-
-	@listen(read_issue)
-	def classify_issue(self) -> str:
-		result = call_llm(get_llm(), f"Classify this issue as bug, feature, or question. Return only one label.\n{self.state.title}\n{self.state.body}").lower()
-		self.state.issue_type = next((kind for kind in ("bug", "feature", "question") if kind in result), "question")
-		return self.state.issue_type
-
-	@router(classify_issue)
-	def route_type(self) -> str:
-		return self.state.issue_type
-
-	@listen("bug")
-	def bug_crew(self) -> str:
-		self.state.label = "bug"
-		self.state.comment = one_agent_crew(
-			get_llm(), "Bug Triage Analyst", "Assess severity and make reproduction steps actionable.", "An experienced software triager.",
-			f"Assess severity and list reproduction steps based only on this report.\n{self.state.title}\n{self.state.body}", "Severity and reproduction steps.",
-		)
-		return self.state.comment
-
-	@listen("feature")
-	def feature_crew(self) -> str:
-		self.state.label = "feature"
-		self.state.comment = one_agent_crew(
-			get_llm(), "Product Analyst", "Turn feature requests into clear user stories.", "A product analyst.",
-			f"Write a concise user story and acceptance criteria for this request: {self.state.title}\n{self.state.body}", "User story and acceptance criteria.",
-		)
-		return self.state.comment
-
-	@listen("question")
-	def answer_crew(self) -> str:
-		self.state.label = "question"
-		tools = [ScrapeWebsiteTool(website_url=self.state.docs_url)] if self.state.docs_url else []
-		self.state.comment = one_agent_crew(
-			get_llm(), "Documentation Support", "Answer the issue using the supplied documentation when available.", "A careful technical support engineer.",
-			f"Answer this question. Use the documentation tool if available and say when details are uncertain.\n{self.state.title}\n{self.state.body}\nDocs: {self.state.docs_url or 'not supplied'}",
-			"A helpful, grounded answer.", tools,
-		)
-		return self.state.comment
-
-	@listen(or_(bug_crew, feature_crew, answer_crew))
-	def post_reply(self) -> dict[str, str]:
-		return {"label": self.state.label, "comment": self.state.comment}
-
-
-# Routes reported issues to bug, feature-request, or documentation-answer crews.
-@app.post("/agent/7")
-def bug_triage(request: BugRequest) -> Any:
-	inputs = request.model_dump(mode="json", exclude_none=True)
-	return safe_response(lambda: BugFlow().kickoff(inputs=inputs))
-
-
-class RepurposeState(BaseModel):
-	article_url: str = ""
-	article_text: str = ""
-	key_points: str = ""
-	linkedin: str = ""
-	twitter: str = ""
-	newsletter: str = ""
-
-
-class RepurposeFlow(Flow[RepurposeState]):
-	@start()
-	def load_article(self) -> str:
-		if self.state.article_text:
-			return self.state.article_text
-		response = requests.get(self.state.article_url, timeout=20, headers={"User-Agent": "CREWAI content workflow/1.0"})
-		response.raise_for_status()
-		soup = BeautifulSoup(response.text, "html.parser")
-		for element in soup(["script", "style", "nav", "footer", "header"]):
-			element.decompose()
-		article = soup.find("article") or soup.body or soup
-		self.state.article_text = article.get_text("\n", strip=True)[:50_000]
-		if not self.state.article_text:
-			raise ValueError("No readable article text was found at article_url.")
-		return self.state.article_text
-
-	@listen(load_article)
-	def extract_points(self) -> str:
-		self.state.key_points = call_llm(get_llm(), f"Extract the central thesis and key facts as concise bullets. Do not add information.\n{self.state.article_text}")
-		return self.state.key_points
-
-	@listen(extract_points)
-	async def linkedin_crew(self) -> str:
-		self.state.linkedin = await asyncio.to_thread(
-			one_agent_crew, get_llm(), "LinkedIn Writer", "Write an engaging LinkedIn post around 150 words.", "A thoughtful professional social writer.",
-			f"Create a LinkedIn post with a strong hook, about 150 words, from these points: {self.state.key_points}", "A LinkedIn post.",
-		)
-		return self.state.linkedin
-
-	@listen(extract_points)
-	async def twitter_crew(self) -> str:
-		self.state.twitter = await asyncio.to_thread(
-			one_agent_crew, get_llm(), "Thread Writer", "Write a six-tweet thread.", "A concise social media writer.",
-			f"Write exactly six numbered tweets from these points: {self.state.key_points}", "A six-tweet thread.",
-		)
-		return self.state.twitter
-
-	@listen(extract_points)
-	async def newsletter_crew(self) -> str:
-		self.state.newsletter = await asyncio.to_thread(
-			one_agent_crew, get_llm(), "Newsletter Writer", "Write an intro and three useful bullets.", "A clear newsletter editor.",
-			f"Write a short newsletter intro and exactly three bullets from these points: {self.state.key_points}", "A newsletter intro and three bullets.",
-		)
-		return self.state.newsletter
-
-	@listen(and_(linkedin_crew, twitter_crew, newsletter_crew))
-	def publish_pack(self) -> dict[str, str]:
-		return {"linkedin": self.state.linkedin, "twitter_thread": self.state.twitter, "newsletter": self.state.newsletter}
-
-
-# Repurposes article content into three concurrently generated publishing formats.
-@app.post("/agent/8")
-async def content_repurposing(request: RepurposeRequest) -> Any:
-	inputs = {"article_url": str(request.article_url) if request.article_url else "", "article_text": request.article_text or ""}
-	return await safe_response_async(lambda: RepurposeFlow().kickoff_async(inputs=inputs))
-
-
-class LeadState(BaseModel):
-	name: str = ""
-	website: str = ""
-	profile: str = ""
-	score: str = ""
-	action: str = ""
-	email_draft: str = ""
-
-
-class LeadFlow(Flow[LeadState]):
-	@start()
-	def capture_lead(self) -> str:
-		return f"{self.state.name}: {self.state.website}"
-
-	@listen(capture_lead)
-	def enrich_crew(self) -> str:
-		self.state.profile = one_agent_crew(
-			get_llm(), "Lead Researcher", "Build a concise lead profile from the public website.", "A careful business researcher.",
-			f"Review the website and summarize the organization, product, audience, and likely needs. Lead: {self.state.name}. Website: {self.state.website}",
-			"A concise evidence-based lead profile.", [ScrapeWebsiteTool(website_url=self.state.website)],
-		)
-		return self.state.profile
-
-	@router(enrich_crew)
-	def score_lead(self) -> str:
-		result = call_llm(get_llm(), f"Classify this lead as hot, warm, or cold based on likely fit and buying intent. Return only one word.\nName: {self.state.name}\nProfile: {self.state.profile}").lower()
-		self.state.score = next((kind for kind in ("hot", "warm", "cold") if kind in result), "warm")
-		return self.state.score
-
-	@listen("hot")
-	def outreach_crew(self) -> str:
-		self.state.action = "outreach"
-		self.state.email_draft = one_agent_crew(
-			get_llm(), "Outreach Writer", "Draft a relevant personal introduction email.", "A respectful B2B communicator.",
-			f"Draft a concise personal email to {self.state.name} based only on this profile. Avoid unsupported personalization: {self.state.profile}", "A personal outreach email.",
-		)
-		return self.state.email_draft
-
-	@listen("warm")
-	def add_to_nurture(self) -> str:
-		self.state.action = "nurture"
-		return self.state.action
-
-	@listen("cold")
-	def archive_lead(self) -> str:
-		self.state.action = "archive"
-		return self.state.action
-
-	@listen(or_(outreach_crew, add_to_nurture, archive_lead))
-	def log_lead(self) -> dict[str, str]:
-		return {"score": self.state.score, "action": self.state.action, "profile": self.state.profile, "email_draft": self.state.email_draft}
-
-
-# Enriches a public lead profile and routes it to outreach, nurture, or archive.
-@app.post("/agent/9")
-def lead_qualification(request: LeadRequest) -> Any:
-	return safe_response(lambda: LeadFlow().kickoff(inputs={"name": request.name, "website": str(request.website)}))
-
-
-class ApprovalState(BaseModel):
-	topic: str = ""
-	audience: str = ""
-	draft: str = ""
-	decision: str = ""
-	feedback: str = ""
-	stage: str = ""
-	final_report: str = ""
-
-
-class ApprovalFlow(Flow[ApprovalState]):
-	@start()
-	def collect_topic(self) -> str:
-		return self.state.topic
-
-	@router(collect_topic)
-	def route_stage(self) -> str:
-		if not self.state.draft:
-			self.state.stage = "new"
-		else:
-			self.state.stage = self.state.decision
-		return self.state.stage
-
-	@listen("new")
-	def research_and_write(self) -> str:
-		llm = get_llm()
-		researcher_one = make_agent("Researcher One", "Find core facts and context", "A careful researcher.", llm, [SearchTool()])
-		researcher_two = make_agent("Researcher Two", "Find relevant counterpoints", "An evidence-focused researcher.", llm, [SearchTool()])
-		researcher_three = make_agent("Researcher Three", "Find audience-relevant examples", "A practical researcher.", llm, [SearchTool()])
-		research_tasks = [
-			make_task(f"Research the topic for {self.state.audience}: {self.state.topic}", "Core facts and sources.", researcher_one),
-			make_task(f"Find important caveats and counterpoints for: {self.state.topic}", "Caveats and counterpoints.", researcher_two),
-			make_task(f"Find relevant examples for audience {self.state.audience} on: {self.state.topic}", "Relevant examples.", researcher_three),
-		]
-		research = output_text(run_crew([researcher_one, researcher_two, researcher_three], research_tasks, llm))
-		self.state.draft = one_agent_crew(
-			llm, "Report Writer", "Write a well-supported report for the target audience.", "A clear, accurate report writer.",
-			f"Write a polished report about {self.state.topic} for {self.state.audience}, using this research: {research}", "A Markdown report draft.",
-		)
-		self.state.stage = "awaiting_review"
-		return self.state.draft
-
-	@listen("revise")
-	def revision_crew(self) -> str:
-		self.state.draft = one_agent_crew(
-			get_llm(), "Revision Editor", "Revise the report according to the feedback while preserving factual accuracy.", "An attentive editor.",
-			f"Revise this draft for {self.state.audience}. Apply the feedback and return the full revised report.\nFEEDBACK: {self.state.feedback}\nDRAFT: {self.state.draft}",
-			"A complete revised Markdown report.",
-		)
-		self.state.stage = "awaiting_review"
-		return self.state.draft
-
-	@listen("approved")
-	def publish_final_report(self) -> str:
-		self.state.final_report = self.state.draft
-		self.state.stage = "published"
-		return self.state.final_report
-
-	@listen(or_(research_and_write, revision_crew, publish_final_report))
-	def return_report(self) -> dict[str, str]:
-		result = {"status": self.state.stage}
-		result["final_report" if self.state.stage == "published" else "draft"] = self.state.final_report if self.state.stage == "published" else self.state.draft
-		return result
-
-
-# Supports two-call research, revision, and explicit approval before publication.
-@app.post("/agent/10")
-def approval_report(request: ApprovalRequest) -> Any:
-	inputs = request.model_dump(exclude_none=True)
-	return safe_response(lambda: ApprovalFlow().kickoff(inputs=inputs))
+    """Computes pandas statistics from CSV text and produces a reviewed findings report."""
+    try:
+        frame = pd.read_csv(StringIO(request.csv_text))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="csv_text must contain valid CSV data with a header row.") from exc
+    if frame.empty or len(frame.columns) == 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV data must contain at least one row and one column.")
+
+    numeric = frame.select_dtypes(include="number").describe().to_dict()
+    stats = CsvStats(
+        rows=int(len(frame)),
+        columns=[str(column) for column in frame.columns],
+        numeric_summary={
+            str(column): {str(key): float(value) for key, value in values.items() if pd.notna(value)}
+            for column, values in numeric.items()
+        },
+    )
+
+    llm = create_llm()
+    analyst = Agent(role="Data Analyst", goal="Describe data statistics accurately", backstory="A rigorous quantitative analyst.", llm=llm, verbose=False)
+    insight_writer = Agent(role="Insight Writer", goal="Select the three most useful findings", backstory="A business-focused analyst.", llm=llm, verbose=False)
+    reviewer = Agent(role="Reviewer", goal="Check each reported number against source statistics", backstory="A skeptical data reviewer.", llm=llm, verbose=False)
+
+    data_context = stats.model_dump_json()
+    task_stats = Task(
+        description=f"Analyze these pandas-computed CSV statistics and return the CsvStats structure only: {data_context}",
+        expected_output="A CsvStats object.",
+        agent=analyst,
+        output_pydantic=CsvStats,
+    )
+    task_insight = Task(
+        description=f"Write the top three useful findings from these verified statistics: {data_context}",
+        expected_output="Three concise findings.",
+        agent=insight_writer,
+    )
+    task_review = Task(
+        description="Review the findings for numerical accuracy against the supplied statistics and return a short Markdown report.",
+        expected_output="A checked Markdown report with the top three findings.",
+        agent=reviewer,
+        context=[task_stats, task_insight],
+    )
+
+    crew = Crew(agents=[analyst, insight_writer, reviewer], tasks=[task_stats, task_insight, task_review], process=Process.sequential, verbose=False)
+    report = crew_output_text(execute_crew_with_retry(crew))
+    stats_artifact = json_artifact(4, "csv_stats", stats.model_dump(mode="json"))
+    report_artifact = save_artifact(4, "data_report", report)
+    return {
+        "project": 4,
+        "result": {"stats": stats.model_dump(mode="json"), "report": report, "artifacts": {"stats": stats_artifact, "report": report_artifact}},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Project 5 - Customer Support Flow (categorize -> route -> resolve)
+# ---------------------------------------------------------------------------
+
+class SupportFlowState(BaseModel):
+    ticket: str = ""
+    category: str = ""
+    priority: str = "normal"
+    resolution: str = ""
+
+
+class SupportFlow(Flow[SupportFlowState]):
+    @start()
+    def receive_ticket(self) -> str:
+        return self.state.ticket
+
+    @listen(receive_ticket)
+    def categorize_ticket(self) -> str:
+        llm = create_llm()
+        result = prompt_llm(
+            llm,
+            f"Categorize this support ticket as billing, account_access, technical, feature, or other. Return only the category.\n\n{self.state.ticket}",
+        )
+        normalized = result.strip().lower()
+        self.state.category = next((name for name in ("billing", "account_access", "technical", "feature") if name in normalized), "other")
+        return self.state.category
+
+    @router(categorize_ticket)
+    def route_by_category(self) -> str:
+        return self.state.category if self.state.category in ("billing", "account_access") else "other"
+
+    @listen("billing")
+    def prioritize_billing(self) -> str:
+        self.state.priority = "high"
+        return "billing"
+
+    @listen("account_access")
+    def prioritize_account_access(self) -> str:
+        self.state.priority = "high"
+        return "account_access"
+
+    @listen("other")
+    def prioritize_other(self) -> str:
+        self.state.priority = "normal"
+        return "other"
+
+    @listen(or_(prioritize_billing, prioritize_account_access, prioritize_other))
+    def resolve_ticket(self) -> dict[str, str]:
+        llm = create_llm()
+        agent = Agent(
+            role="Support Specialist",
+            goal="Resolve the customer's ticket clearly and safely.",
+            backstory="A helpful support specialist.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Write a concise resolution for this {self.state.category} ticket (priority: {self.state.priority}): {self.state.ticket}",
+            expected_output="A customer-ready resolution.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.resolution = crew_output_text(execute_crew_with_retry(crew))
+        return {"category": self.state.category, "priority": self.state.priority, "resolution": self.state.resolution}
+
+
+@app.post("/agent5")
+def customer_support(request: SupportRequest) -> dict[str, Any]:
+    result = SupportFlow().kickoff(inputs={"ticket": request.ticket})
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    artifact_path = save_artifact(5, "support_resolution", str(result))
+    return {"project": 5, "result": {**result, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Project 6 - Resume Screening Flow (score -> shortlist summary / rejection email)
+# ---------------------------------------------------------------------------
+
+class ResumeFlowState(BaseModel):
+    resume_text: str = ""
+    job_description: str = ""
+    score: int = 0
+    decision: str = ""
+    summary: str = ""
+    rejection_email: str = ""
+
+
+class ResumeFlow(Flow[ResumeFlowState]):
+    @start()
+    def load_resume(self) -> str:
+        return self.state.resume_text
+
+    @listen(load_resume)
+    def score_resume(self) -> int:
+        llm = create_llm()
+        response = prompt_llm(
+            llm,
+            f"Score the resume's fit to the job description from 0 to 10. Return exactly one integer.\nJOB:\n{self.state.job_description}\nRESUME:\n{self.state.resume_text}",
+        )
+        match = re.search(r"\b(10|[0-9])\b", response)
+        if not match:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Resume scorer did not return a valid 0–10 integer. Please retry.",
+            )
+        self.state.score = int(match.group(1))
+        return self.state.score
+
+    @router(score_resume)
+    def check_score(self) -> str:
+        self.state.decision = "shortlist" if self.state.score >= 7 else "reject"
+        return self.state.decision
+
+    @listen("shortlist")
+    def summarize_candidate(self) -> str:
+        llm = create_llm()
+        agent = Agent(
+            role="Recruiting Analyst",
+            goal="Summarize candidate strengths and gaps against the role.",
+            backstory="A fair, evidence-based recruiter.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Summarize strengths and gaps for this resume against the job description.\nJOB: {self.state.job_description}\nRESUME: {self.state.resume_text}",
+            expected_output="A concise strengths-and-gaps summary.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.summary = crew_output_text(execute_crew_with_retry(crew))
+        return self.state.summary
+
+    @listen("reject")
+    def draft_rejection(self) -> str:
+        llm = create_llm()
+        agent = Agent(
+            role="Recruiter",
+            goal="Draft a kind, professional rejection email.",
+            backstory="A considerate recruiting communicator.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description="Write a brief, polite rejection email for an applicant. Do not make claims about the candidate that were not provided.",
+            expected_output="A ready-to-send rejection email.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.rejection_email = crew_output_text(execute_crew_with_retry(crew))
+        return self.state.rejection_email
+
+    @listen(or_(summarize_candidate, draft_rejection))
+    def save_results(self) -> dict[str, Any]:
+        response: dict[str, Any] = {"score": self.state.score, "decision": self.state.decision}
+        key = "summary" if self.state.decision == "shortlist" else "rejection_email"
+        response[key] = self.state.summary if self.state.decision == "shortlist" else self.state.rejection_email
+        return response
+
+
+@app.post("/agent6")
+def resume_screening(request: ResumeRequest) -> dict[str, Any]:
+    result = ResumeFlow().kickoff(inputs=request.model_dump())
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    artifact_path = save_artifact(6, "resume_screening", str(result))
+    return {"project": 6, "result": {**result, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Project 7 - Bug Triage Flow (classify -> bug/feature/question crew)
+# ---------------------------------------------------------------------------
+
+class BugFlowState(BaseModel):
+    title: str = ""
+    body: str = ""
+    docs_url: str = ""
+    issue_type: str = ""
+    label: str = ""
+    comment: str = ""
+
+
+class BugFlow(Flow[BugFlowState]):
+    @start()
+    def read_issue(self) -> str:
+        return f"{self.state.title}\n{self.state.body}"
+
+    @listen(read_issue)
+    def classify_issue(self) -> str:
+        llm = create_llm()
+        result = prompt_llm(
+            llm,
+            f"Classify this issue as bug, feature, or question. Return only one label.\n{self.state.title}\n{self.state.body}",
+        ).lower()
+        self.state.issue_type = next((kind for kind in ("bug", "feature", "question") if kind in result), "question")
+        return self.state.issue_type
+
+    @router(classify_issue)
+    def route_type(self) -> str:
+        return self.state.issue_type
+
+    @listen("bug")
+    def bug_crew(self) -> str:
+        self.state.label = "bug"
+        llm = create_llm()
+        agent = Agent(
+            role="Bug Triage Analyst",
+            goal="Assess severity and make reproduction steps actionable.",
+            backstory="An experienced software triager.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Assess severity and list reproduction steps based only on this report.\n{self.state.title}\n{self.state.body}",
+            expected_output="Severity and reproduction steps.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.comment = crew_output_text(execute_crew_with_retry(crew))
+        return self.state.comment
+
+    @listen("feature")
+    def feature_crew(self) -> str:
+        self.state.label = "feature"
+        llm = create_llm()
+        agent = Agent(
+            role="Product Analyst",
+            goal="Turn feature requests into clear user stories.",
+            backstory="A product analyst.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Write a concise user story and acceptance criteria for this request: {self.state.title}\n{self.state.body}",
+            expected_output="User story and acceptance criteria.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.comment = crew_output_text(execute_crew_with_retry(crew))
+        return self.state.comment
+
+    @listen("question")
+    def answer_crew(self) -> str:
+        self.state.label = "question"
+        llm = create_llm()
+        tools = [ScrapeWebsiteTool(website_url=self.state.docs_url)] if self.state.docs_url else []
+        agent = Agent(
+            role="Documentation Support",
+            goal="Answer the issue using the supplied documentation when available.",
+            backstory="A careful technical support engineer.",
+            llm=llm,
+            tools=tools,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Answer this question. Use the documentation tool if available and say when details are uncertain.\n{self.state.title}\n{self.state.body}\nDocs: {self.state.docs_url or 'not supplied'}",
+            expected_output="A helpful, grounded answer.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.comment = crew_output_text(execute_crew_with_retry(crew))
+        return self.state.comment
+
+    @listen(or_(bug_crew, feature_crew, answer_crew))
+    def post_reply(self) -> dict[str, str]:
+        return {"label": self.state.label, "comment": self.state.comment}
+
+
+@app.post("/agent7")
+def bug_triage(request: BugRequest) -> dict[str, Any]:
+    inputs = request.model_dump(mode="json", exclude_none=True)
+    result = BugFlow().kickoff(inputs=inputs)
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    artifact_path = save_artifact(7, "bug_triage", str(result))
+    return {"project": 7, "result": {**result, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Project 8 - Content Repurposing Flow (load article -> key points -> concurrent formats)
+# ---------------------------------------------------------------------------
+
+class RepurposeFlowState(BaseModel):
+    article_url: str = ""
+    article_text: str = ""
+    key_points: str = ""
+    linkedin: str = ""
+    twitter: str = ""
+    newsletter: str = ""
+
+
+class RepurposeFlow(Flow[RepurposeFlowState]):
+    @start()
+    def load_article(self) -> str:
+        if self.state.article_text:
+            return self.state.article_text
+        try:
+            response = requests.get(
+                self.state.article_url,
+                timeout=20,
+                headers={"User-Agent": "CrewAI content workflow/1.0"},
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to fetch article_url: {exc}",
+            ) from exc
+        soup = BeautifulSoup(response.text, "html.parser")
+        for element in soup(["script", "style", "nav", "footer", "header"]):
+            element.decompose()
+        article = soup.find("article") or soup.body or soup
+        self.state.article_text = article.get_text("\n", strip=True)[:50_000]
+        if not self.state.article_text:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="No readable article text was found at article_url.",
+            )
+        return self.state.article_text
+
+    @listen(load_article)
+    def extract_points(self) -> str:
+        llm = create_llm()
+        self.state.key_points = prompt_llm(
+            llm,
+            f"Extract the central thesis and key facts as concise bullets. Do not add information.\n{self.state.article_text}",
+        )
+        return self.state.key_points
+
+    @listen(extract_points)
+    async def linkedin_crew(self) -> str:
+        llm = create_llm()
+        agent = Agent(
+            role="LinkedIn Writer",
+            goal="Write an engaging LinkedIn post around 150 words.",
+            backstory="A thoughtful professional social writer.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Create a LinkedIn post with a strong hook, about 150 words, from these points: {self.state.key_points}",
+            expected_output="A LinkedIn post.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.linkedin = await asyncio.to_thread(lambda: crew_output_text(execute_crew_with_retry(crew)))
+        return self.state.linkedin
+
+    @listen(extract_points)
+    async def twitter_crew(self) -> str:
+        llm = create_llm()
+        agent = Agent(
+            role="Thread Writer",
+            goal="Write a six-tweet thread.",
+            backstory="A concise social media writer.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Write exactly six numbered tweets from these points: {self.state.key_points}",
+            expected_output="A six-tweet thread.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.twitter = await asyncio.to_thread(lambda: crew_output_text(execute_crew_with_retry(crew)))
+        return self.state.twitter
+
+    @listen(extract_points)
+    async def newsletter_crew(self) -> str:
+        llm = create_llm()
+        agent = Agent(
+            role="Newsletter Writer",
+            goal="Write an intro and three useful bullets.",
+            backstory="A clear newsletter editor.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Write a short newsletter intro and exactly three bullets from these points: {self.state.key_points}",
+            expected_output="A newsletter intro and three bullets.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.newsletter = await asyncio.to_thread(lambda: crew_output_text(execute_crew_with_retry(crew)))
+        return self.state.newsletter
+
+    @listen(and_(linkedin_crew, twitter_crew, newsletter_crew))
+    def publish_pack(self) -> dict[str, str]:
+        return {"linkedin": self.state.linkedin, "twitter_thread": self.state.twitter, "newsletter": self.state.newsletter}
+
+
+@app.post("/agent8")
+async def content_repurposing(request: RepurposeRequest) -> dict[str, Any]:
+    inputs = {"article_url": str(request.article_url) if request.article_url else "", "article_text": request.article_text or ""}
+    result = await RepurposeFlow().kickoff_async(inputs=inputs)
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    artifact_path = save_artifact(8, "content_repurposing", str(result))
+    return {"project": 8, "result": {**result, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Project 9 - Lead Qualification Flow (scrape profile -> score -> route)
+# ---------------------------------------------------------------------------
+
+class LeadFlowState(BaseModel):
+    name: str = ""
+    website: str = ""
+    profile: str = ""
+    score: str = ""
+    action: str = ""
+    email_draft: str = ""
+
+
+class LeadFlow(Flow[LeadFlowState]):
+    @start()
+    def capture_lead(self) -> str:
+        return f"{self.state.name}: {self.state.website}"
+
+    @listen(capture_lead)
+    def enrich_crew(self) -> str:
+        llm = create_llm()
+        agent = Agent(
+            role="Lead Researcher",
+            goal="Build a concise lead profile from the public website.",
+            backstory="A careful business researcher.",
+            llm=llm,
+            tools=[ScrapeWebsiteTool(website_url=self.state.website)],
+            verbose=False,
+        )
+        task = Task(
+            description=f"Review the website and summarize the organization, product, audience, and likely needs. Lead: {self.state.name}. Website: {self.state.website}",
+            expected_output="A concise evidence-based lead profile.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.profile = crew_output_text(execute_crew_with_retry(crew))
+        return self.state.profile
+
+    @router(enrich_crew)
+    def score_lead(self) -> str:
+        llm = create_llm()
+        result = prompt_llm(
+            llm,
+            f"Classify this lead as hot, warm, or cold based on likely fit and buying intent. Return only one word.\nName: {self.state.name}\nProfile: {self.state.profile}",
+        ).lower()
+        self.state.score = next((kind for kind in ("hot", "warm", "cold") if kind in result), "warm")
+        return self.state.score
+
+    @listen("hot")
+    def outreach_crew(self) -> str:
+        self.state.action = "outreach"
+        llm = create_llm()
+        agent = Agent(
+            role="Outreach Writer",
+            goal="Draft a relevant personal introduction email.",
+            backstory="A respectful B2B communicator.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Draft a concise personal email to {self.state.name} based only on this profile. Avoid unsupported personalization: {self.state.profile}",
+            expected_output="A personal outreach email.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.email_draft = crew_output_text(execute_crew_with_retry(crew))
+        return self.state.email_draft
+
+    @listen("warm")
+    def add_to_nurture(self) -> str:
+        self.state.action = "nurture"
+        return self.state.action
+
+    @listen("cold")
+    def archive_lead(self) -> str:
+        self.state.action = "archive"
+        return self.state.action
+
+    @listen(or_(outreach_crew, add_to_nurture, archive_lead))
+    def log_lead(self) -> dict[str, str]:
+        return {"score": self.state.score, "action": self.state.action, "profile": self.state.profile, "email_draft": self.state.email_draft}
+
+
+@app.post("/agent9")
+def lead_qualification(request: LeadRequest) -> dict[str, Any]:
+    result = LeadFlow().kickoff(inputs={"name": request.name, "website": str(request.website)})
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    artifact_path = save_artifact(9, "lead_qualification", str(result))
+    return {"project": 9, "result": {**result, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Project 10 - Approval Report Flow (research/write -> await approval -> revise/publish)
+# ---------------------------------------------------------------------------
+
+class ApprovalFlowState(BaseModel):
+    topic: str = ""
+    audience: str = ""
+    draft: str = ""
+    decision: str = ""
+    feedback: str = ""
+    stage: str = ""
+    final_report: str = ""
+
+
+class ApprovalFlow(Flow[ApprovalFlowState]):
+    @start()
+    def collect_topic(self) -> str:
+        return self.state.topic
+
+    @router(collect_topic)
+    def route_stage(self) -> str:
+        if not self.state.draft:
+            self.state.stage = "new"
+        else:
+            self.state.stage = self.state.decision or "new"
+        return self.state.stage
+
+    @listen("new")
+    def research_and_write(self) -> str:
+        llm = create_llm()
+        researcher_one = Agent(role="Researcher One", goal="Find core facts and context", backstory="A careful researcher.", llm=llm, tools=[WebSearchTool()], verbose=False)
+        researcher_two = Agent(role="Researcher Two", goal="Find relevant counterpoints", backstory="An evidence-focused researcher.", llm=llm, tools=[WebSearchTool()], verbose=False)
+        researcher_three = Agent(role="Researcher Three", goal="Find audience-relevant examples", backstory="A practical researcher.", llm=llm, tools=[WebSearchTool()], verbose=False)
+        research_tasks = [
+            Task(description=f"Research the topic for {self.state.audience}: {self.state.topic}", expected_output="Core facts and sources.", agent=researcher_one),
+            Task(description=f"Find important caveats and counterpoints for: {self.state.topic}", expected_output="Caveats and counterpoints.", agent=researcher_two),
+            Task(description=f"Find relevant examples for audience {self.state.audience} on: {self.state.topic}", expected_output="Relevant examples.", agent=researcher_three),
+        ]
+        research = crew_output_text(execute_crew_with_retry(Crew(agents=[researcher_one, researcher_two, researcher_three], tasks=research_tasks, process=Process.sequential, verbose=False)))
+
+        writer = Agent(role="Report Writer", goal="Write a well-supported report for the target audience.", backstory="A clear, accurate report writer.", llm=llm, verbose=False)
+        write_task = Task(
+            description=f"Write a polished report about {self.state.topic} for {self.state.audience}, using this research: {research}",
+            expected_output="A Markdown report draft.",
+            agent=writer,
+        )
+        self.state.draft = crew_output_text(execute_crew_with_retry(Crew(agents=[writer], tasks=[write_task], process=Process.sequential, verbose=False)))
+        self.state.stage = "awaiting_review"
+        return self.state.draft
+
+    @listen("revise")
+    def revision_crew(self) -> str:
+        llm = create_llm()
+        agent = Agent(
+            role="Revision Editor",
+            goal="Revise the report according to the feedback while preserving factual accuracy.",
+            backstory="An attentive editor.",
+            llm=llm,
+            verbose=False,
+        )
+        task = Task(
+            description=f"Revise this draft for {self.state.audience}. Apply the feedback and return the full revised report.\nFEEDBACK: {self.state.feedback}\nDRAFT: {self.state.draft}",
+            expected_output="A complete revised Markdown report.",
+            agent=agent,
+        )
+        crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+        self.state.draft = crew_output_text(execute_crew_with_retry(crew))
+        self.state.stage = "awaiting_review"
+        return self.state.draft
+
+    @listen("approved")
+    def publish_final_report(self) -> str:
+        self.state.final_report = self.state.draft
+        self.state.stage = "published"
+        return self.state.final_report
+
+    @listen(or_(research_and_write, revision_crew, publish_final_report))
+    def return_report(self) -> dict[str, str]:
+        result = {"status": self.state.stage}
+        key = "final_report" if self.state.stage == "published" else "draft"
+        result[key] = self.state.final_report if self.state.stage == "published" else self.state.draft
+        return result
+
+
+@app.post("/agent10")
+def approval_report(request: ApprovalRequest) -> dict[str, Any]:
+    result = ApprovalFlow().kickoff(
+        inputs={
+            "topic": request.topic,
+            "audience": request.audience,
+            "draft": request.draft or "",
+            "decision": request.decision or "",
+            "feedback": request.feedback or "",
+        }
+    )
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
+    artifact_path = save_artifact(10, "approval_report", str(result))
+    return {"project": 10, "result": {**result, "artifact": artifact_path}}
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000)

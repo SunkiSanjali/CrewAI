@@ -1,42 +1,168 @@
-# CREWAI Project API
+# CrewAI Project API
 
-FastAPI service exposing ten CrewAI projects as JSON endpoints: sequential and hierarchical Crews, parallel tasks, structured CSV analysis, and routed Flows. Generated artifacts are returned in API responses and are not written to application files.
+FastAPI service exposing ten CrewAI projects rebuilt from the original Colab
+notebooks as JSON endpoints. Projects 1-4 are Crews (Agent/Task/Crew); projects
+5-10 are Flows (Flow with @start/@listen/@router). The Gemini LLM key is loaded
+from `.env` (never hardcoded).
 
-## Local Setup
+## Local setup
 
 Requires Python 3.11.
+
+### Windows (PowerShell)
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-$env:GEMINI_API_KEY = "your-gemini-api-key"
-uvicorn app:app --reload
+copy .env.example .env
+# edit .env and set GEMINI_API_KEY
+python app.py
+# or
+uvicorn app:app --port 8000
 ```
 
-Open `http://127.0.0.1:8000/docs` to inspect schemas and submit requests. The API key must be set in the process environment; it is never stored in this project.
+### macOS / Linux
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# edit .env and set GEMINI_API_KEY
+python app.py
+# or
+uvicorn app:app --port 8000
+```
+
+Open `http://127.0.0.1:8000/docs` to inspect schemas and submit requests.
 
 ## Routes
 
-| Route | Input fields | Result |
-|---|---|---|
-| `POST /agent/1` | `topic` | Edited Markdown blog post |
-| `POST /agent/2` | `competitor_urls` (1-3 HTTP(S) URLs) | Hierarchical competitor and SWOT report |
-| `POST /agent/3` | `transcript` | Meeting summary, actions, and decisions |
-| `POST /agent/4` | `csv_text` | Pandas statistics and reviewed findings |
-| `POST /agent/5` | `ticket` | Category, priority, and support resolution |
-| `POST /agent/6` | `resume_text`, `job_description` | Score, decision, and summary or rejection email |
-| `POST /agent/7` | `title`, `body`, optional `docs_url` | Issue label and triage response |
-| `POST /agent/8` | `article_text` or `article_url` | LinkedIn post, six-tweet thread, and newsletter |
-| `POST /agent/9` | `name`, `website` | Lead score, action, profile, and email draft |
-| `POST /agent/10` | `topic`, `audience`, optional `draft`, `decision`, `feedback` | Draft/revision or final report |
+| Route | Method | Input fields | Result |
+|-------|--------|--------------|--------|
+| `/agent1` | POST | `topic` | Edited Markdown blog post |
+| `/agent2` | POST | `competitor_urls` (1-3 HTTPS URLs) | Hierarchical competitor + SWOT report |
+| `/agent3` | POST | `transcript` | Meeting summary, actions, decisions |
+| `/agent4` | POST | `csv_text` | Pandas statistics + reviewed findings report |
+| `/agent5` | POST | `ticket` | Category, priority, support resolution |
+| `/agent6` | POST | `resume_text`, `job_description` | Score, decision, summary or rejection email |
+| `/agent7` | POST | `title`, `body`, optional `docs_url` | Issue label + triage response |
+| `/agent8` | POST | `article_url` or `article_text` | LinkedIn post, six-tweet thread, newsletter |
+| `/agent9` | POST | `name`, `website` | Lead score, action, profile, email draft |
+| `/agent10` | POST | `topic`, `audience`, optional `draft`, `decision`, `feedback` | Draft / revision / final report |
 
-`GET /` returns service information and `GET /health` returns the health status. For `/agent/10`, call once without `draft` to receive a draft with `awaiting_review`; call again with that draft and `decision` set to `revise` (also provide `feedback`) or `approved`.
+`GET /` returns service info; `GET /health` returns `{status: "ok"}`.
 
-## Render Deployment
+Generated outputs are saved to the `artifacts/` folder and the artifact path is
+included in each response.
 
-- **Build Command:** `pip install -r requirements.txt`
-- **Start Command:** `uvicorn app:app --host 0.0.0.0 --port $PORT`
-- **Environment Variables:** `GEMINI_API_KEY` = your Gemini API key; `PYTHON_VERSION` = `3.11.9`
+## Sample JSON requests
 
-Live URL: `https://<your-render-service>.onrender.com`
+### 1 - Blog Post Crew
+```json
+POST /agent1
+{"topic": "The rise of remote work"}
+```
+
+### 2 - Competitor Analysis Crew
+```json
+POST /agent2
+{"competitor_urls": ["https://example-competitor-a.com", "https://example-competitor-b.com"]}
+```
+
+### 3 - Meeting Notes Crew
+```json
+POST /agent3
+{"transcript": "Thanks everyone for joining. Action: Sarah to draft the proposal by Friday. Decision: launch next month."}
+```
+
+### 4 - Data Report Crew
+```json
+POST /agent4
+{"csv_text": "date,revenue,region\n2024-01-01,1000,US\n2024-01-02,1200,EU\n"}
+```
+
+### 5 - Customer Support Flow
+```json
+POST /agent5
+{"ticket": "I cannot reset my password and I am locked out of my account."}
+```
+
+### 6 - Resume Screening Flow
+```json
+POST /agent6
+{"resume_text": "...", "job_description": "..."}
+```
+
+### 7 - Bug Triage Flow
+```json
+POST /agent7
+{"title": "Login fails on mobile", "body": "Tapping submit shows a 500 error on iOS Safari.", "docs_url": "https://docs.example.com/api/login"}
+```
+
+### 8 - Content Repurposing Flow
+```json
+POST /agent8
+{"article_text": "Paste article text here..."}
+```
+or
+```json
+POST /agent8
+{"article_url": "https://example.com/article"}
+```
+
+### 9 - Lead Qualification Flow
+```json
+POST /agent9
+{"name": "Acme Corp", "website": "https://acme.example.com"}
+```
+
+### 10 - Approval Report Flow (two-call protocol)
+Call 1 - create a draft:
+```json
+POST /agent10
+{"topic": "Quarterly security review", "audience": "engineering"}
+```
+Returns `{"status": "awaiting_review", "draft": "..."}`.
+
+Call 2 - approve:
+```json
+POST /agent10
+{"topic": "Quarterly security review", "audience": "engineering", "draft": "<draft from call 1>", "decision": "approved"}
+```
+Returns `{"status": "published", "final_report": "..."}`.
+
+Call 2 - revise:
+```json
+POST /agent10
+{"topic": "Quarterly security review", "audience": "engineering", "draft": "<draft from call 1>", "decision": "revise", "feedback": "Add more detail on encryption."}
+```
+Returns `{"status": "awaiting_review", "draft": "<revised>"}`.
+
+## Error handling
+
+- `400` - invalid input (validation failure)
+- `500` - unexpected error, including LLM failures after retries
+
+LLM calls are retried up to 3 times on temporary errors (503 / rate limit /
+quota / timeout).
+
+## Test checklist
+
+From `http://127.0.0.1:8000/docs`:
+
+- [ ] `GET /` returns service info
+- [ ] `GET /health` returns `{status: "ok"}`
+- [ ] `/agent1` returns `{"project": 1, "result": {"blog_post": "...", "artifact": "..."}}`
+- [ ] `/agent2` returns `{"project": 2, "result": {"report": "...", "artifact": "..."}}`
+- [ ] `/agent3` returns `{"project": 3, "result": {"meeting_notes": "...", "artifact": "..."}}`
+- [ ] `/agent4` returns `{"project": 4, "result": {"stats": {...}, "report": "...", "artifacts": {...}}}`
+- [ ] `/agent5` returns `{"project": 5, "result": {"category": "...", "priority": "...", "resolution": "...", "artifact": "..."}}`
+- [ ] `/agent6` returns `{"project": 6, "result": {"score": N, "decision": "...", "summary"|"rejection_email": "...", "artifact": "..."}}`
+- [ ] `/agent7` returns `{"project": 7, "result": {"label": "...", "comment": "...", "artifact": "..."}}`
+- [ ] `/agent8` returns `{"project": 8, "result": {"linkedin": "...", "twitter_thread": "...", "newsletter": "...", "artifact": "..."}}`
+- [ ] `/agent9` returns `{"project": 9, "result": {"score": "...", "action": "...", "profile": "...", "email_draft": "...", "artifact": "..."}}`
+- [ ] `/agent10` call 1 returns `awaiting_review` + draft; call 2 with `approved` returns `published` + final_report
+- [ ] Invalid body (e.g. missing `topic`) returns `400`
+- [ ] Missing `GEMINI_API_KEY` returns `503`

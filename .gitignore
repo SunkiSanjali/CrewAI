@@ -1,4 +1,27 @@
+# Secrets – never commit
 .env
-.venv/
+
+# Python bytecode
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated artifacts (server outputs)
+artifacts/
+
+# Test output / scratch files
+test_results.json
+test_agents_output.txt
+test_agent1.ps1
+test_agent1b.ps1
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,9 +1,11 @@
 fastapi
-uvicorn
+uvicorn[standard]
 pydantic
-crewai
+python-dotenv
+crewai[google-genai]
 crewai-tools
 pandas
 requests
 beautifulsoup4
 duckduckgo-search
+ddgs
